@@ -141,6 +141,29 @@ For null-ignoring checks, `evaluated_rows` is the non-null count and is the fail
 denominator. `NotNull` uses the complete row count. Pydantic validates that affected
 rows cannot exceed evaluated rows and that any fraction equals the reported counts.
 
+For `Unique` and `UniqueKey`, `affected_rows` is the duplicate excess: the non-null row
+count minus the exact distinct count. It is stable and aggregate-friendly; it is not the
+number of rows that take part in a duplicate group. Spark normalizes NaN for exact
+distinct aggregation, so two NaNs contribute one excess duplicate. Nulls never do.
+
+## Check configuration semantics
+
+Range bounds must be finite. Positive and negative infinity in the data are compared
+normally, so they pass only when a configured bound does not exclude them. Decimal
+columns accept `Decimal` or integer bounds; float bounds are rejected to avoid silent
+precision loss.
+
+`HasType` compares Spark `DataType` objects directly. It does not group byte, short,
+integer, and long columns into one family, and decimal precision and scale are part of
+equality.
+
+Regex patterns follow Java's regular-expression syntax because Spark evaluates `rlike`
+on the JVM. A malformed pattern becomes an `INVALID_REGEX` result and never enters the
+shared aggregate.
+
+Large `AllowedValues` sets become literal `isin` expressions. When the allowed domain
+contains thousands of values, join a reference table outside this library instead.
+
 ## Profiling execution
 
 Profiling builds one shared scalar aggregate for all selected numeric and string
@@ -148,6 +171,13 @@ columns. It collects one scalar row. Frequent string values require grouped quer
 each query excludes null, uses deterministic ordering, applies `limit(top_k)`, and only
 then collects. `top_k` is capped at 100, so collected category output is bounded even
 for high-cardinality columns.
+
+Numeric profiles contain null and distinct counts, minimum, maximum, mean, and sample
+standard deviation; float and double profiles also contain `nan_count`. String profiles
+contain null and distinct counts, minimum and maximum lengths, and the bounded frequent
+values. Other selected types are rejected before execution. Spark's aggregate semantics
+are preserved: NaN sorts above finite values and may make the maximum, mean, or standard
+deviation NaN, and infinities can likewise produce non-finite aggregates.
 
 Decimal statistics remain `Decimal`; non-finite float results are normalized to string
 tokens before serialization. This prevents JSON from emitting non-standard bare `NaN`
@@ -197,11 +227,9 @@ deliberately Spark-specific (JVM `rlike` regex evaluation, Spark's exact
 vs. NULL distinction). Reimplementing that per engine would either diverge
 silently between engines or become a large second maintenance surface for
 this project's scope. Because there is only one execution semantics behind
-the boundary (Spark's), the check-level portability matrix in
-[README.md](../README.md#fugue-integration-optional) is total by
-construction rather than aspirational — every built-in check behaves
-identically regardless of which side of the Fugue boundary the input
-arrived from.
+the boundary (Spark's), the check semantics in this document hold by
+construction for every input — every built-in check behaves identically
+regardless of which side of the Fugue boundary the input arrived from.
 
 The concrete pandas-conversion caveats documented in
 `spark_data_quality/fugue.py` (float `NaN` vs. SQL `NULL`, integer-column
@@ -209,3 +237,22 @@ upcasting, and the `PySparkTypeError` on a null inside a schema-declared
 integral column via row-oriented input) were each reproduced directly against
 the installed `fugue[spark]==0.9.7` package before being written down, and are
 each covered by a corresponding assertion in `tests/integration/test_fugue.py`.
+
+Pass an explicit Fugue `schema` string, or use a native PySpark `DataFrame`,
+when a column's exact type or null semantics must be preserved.
+
+## Limitations
+
+- Exact `countDistinct` can cause an expensive shuffle on high-cardinality columns.
+- Top-value profiling performs one bounded grouped action per selected string column.
+- Validation reports aggregate failures but no failing source-row samples.
+- JVM regex prevalidation uses the classic PySpark JVM gateway; Spark Connect is not
+  supported.
+- Durations are wall-clock observations, not stable benchmark measurements.
+- `spark_data_quality.fugue` converts its input to Spark first; it never runs checks
+  natively on pandas, DuckDB, Polars, or another Fugue engine.
+
+Useful next steps are configurable approximate distinct counts, cross-column predicates,
+bounded failing-row samples with explicit privacy controls, and a second execution group
+for checks that cannot share scalar aggregation. A CLI is not planned until it provides
+value beyond the Python API.
